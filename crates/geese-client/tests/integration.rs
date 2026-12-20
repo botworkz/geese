@@ -18,8 +18,25 @@ use tokio::sync::Mutex;
 /// without triggering `clippy::await_holding_lock`.
 static ENV_LOCK: Mutex<()> = Mutex::const_new(());
 
+/// A binary of another package in the workspace. Cargo only tells a test where
+/// its own package's binaries are, so look above the test executable.
+fn workspace_bin(name: &str) -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    for dir in exe.ancestors() {
+        let path = dir.join(name);
+        if path.is_file() {
+            return path;
+        }
+        // The top of the target directory.
+        if dir.join("CACHEDIR.TAG").is_file() {
+            break;
+        }
+    }
+    panic!("{name} is not built: run `cargo test --workspace`")
+}
+
 fn spawn_geesed(runtime_root: &Path) -> Child {
-    Command::new(assert_cmd::cargo::cargo_bin("geesed"))
+    Command::new(workspace_bin("geesed"))
         .env("XDG_RUNTIME_DIR", runtime_root)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -98,15 +115,7 @@ async fn ensure_running_connects_to_existing_daemon() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn ensure_running_autospawns_daemon() {
-    let geesed_bin = assert_cmd::cargo::cargo_bin("geesed");
-    if !geesed_bin.exists() {
-        eprintln!(
-            "skipping ensure_running_autospawns_daemon: geesed binary not found at {}",
-            geesed_bin.display()
-        );
-        return;
-    }
-
+    let geesed_bin = workspace_bin("geesed");
     // find_geesed_binary() searches PATH; prepend the dir where cargo placed
     // the geesed binary (target/debug/) so it is found at runtime.
     let geesed_dir = geesed_bin.parent().unwrap();
