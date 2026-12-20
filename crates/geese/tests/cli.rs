@@ -12,16 +12,33 @@ use nix::{
 };
 use tempfile::tempdir;
 
+/// A binary of another package in the workspace. Cargo only tells a test where
+/// its own package's binaries are, so look above the test executable.
+fn workspace_bin(name: &str) -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    for dir in exe.ancestors() {
+        let path = dir.join(name);
+        if path.is_file() {
+            return path;
+        }
+        // The top of the target directory.
+        if dir.join("CACHEDIR.TAG").is_file() {
+            break;
+        }
+    }
+    panic!("{name} is not built: run `cargo test --workspace`")
+}
+
 fn geese() -> Command {
     Command::cargo_bin("geese").unwrap()
 }
 
 fn mock_goose_bin() -> PathBuf {
-    assert_cmd::cargo::cargo_bin("mock-goose")
+    workspace_bin("mock-goose")
 }
 
 fn spawn_geesed(runtime_root: &Path) -> Child {
-    ProcessCommand::new(assert_cmd::cargo::cargo_bin("geesed"))
+    ProcessCommand::new(workspace_bin("geesed"))
         .env("XDG_RUNTIME_DIR", runtime_root)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -30,7 +47,7 @@ fn spawn_geesed(runtime_root: &Path) -> Child {
 }
 
 fn spawn_geesed_with_root(runtime_root: &Path, geese_root: &Path) -> Child {
-    ProcessCommand::new(assert_cmd::cargo::cargo_bin("geesed"))
+    ProcessCommand::new(workspace_bin("geesed"))
         .env("XDG_RUNTIME_DIR", runtime_root)
         .env("GEESE_ROOT", geese_root)
         .env("GEESE_GOOSE_BIN", mock_goose_bin())
@@ -99,7 +116,7 @@ fn status_reports_missing_daemon() {
 fn crud_round_trip() {
     let tempdir = tempdir().unwrap();
     let geese_root = tempdir.path().join("geese-root");
-    let mut daemon = ProcessCommand::new(assert_cmd::cargo::cargo_bin("geesed"))
+    let mut daemon = ProcessCommand::new(workspace_bin("geesed"))
         .env("XDG_RUNTIME_DIR", tempdir.path())
         .env("GEESE_ROOT", &geese_root)
         .stdout(Stdio::null())
