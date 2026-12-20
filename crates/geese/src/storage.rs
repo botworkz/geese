@@ -5,6 +5,7 @@ use std::{
 
 use crate::{
     config::GlobalConfig,
+    env::Env,
     error::{Error, Result},
     profile::{Profile, ProfileMeta},
 };
@@ -12,11 +13,12 @@ use crate::{
 #[derive(Clone, Debug)]
 pub struct Storage {
     root: PathBuf,
+    env: Env,
 }
 
 impl Storage {
     pub fn from_env() -> Result<Self> {
-        match env::var_os("GEESE_ROOT") {
+        match Env::default().var_os("GEESE_ROOT") {
             Some(path) => Ok(Self::at(path.into())),
             None => {
                 let data_dir = dirs::data_dir().ok_or(Error::NoDataDir)?;
@@ -28,7 +30,15 @@ impl Storage {
     pub fn at(path: PathBuf) -> Self {
         Self {
             root: absolutize(path),
+            env: Env::default(),
         }
+    }
+
+    /// Read the variables which steer the working directory and the global
+    /// config from `env`.
+    pub fn with_env(mut self, env: Env) -> Self {
+        self.env = env;
+        self
     }
 
     pub fn list(&self) -> Result<Vec<ProfileMeta>> {
@@ -183,12 +193,12 @@ impl Storage {
 
     /// Load the global geese config from `$XDG_CONFIG_HOME/geese/config.toml`.
     pub fn load_global_config(&self) -> Result<GlobalConfig> {
-        GlobalConfig::load()
+        GlobalConfig::load_with(&self.env)
     }
 
     /// Persist the global geese config to `$XDG_CONFIG_HOME/geese/config.toml`.
     pub fn save_global_config(&self, config: &GlobalConfig) -> Result<()> {
-        config.save()
+        config.save_with(&self.env)
     }
 
     /// Resolve the effective working directory for `name` by walking:
@@ -212,19 +222,19 @@ impl Storage {
             "GEESE_PROFILE_CWD_{}",
             name.to_uppercase().replace('-', "_")
         );
-        if let Some(val) = env::var_os(&env_key) {
+        if let Some(val) = self.env.var_os(&env_key) {
             return PathBuf::from(val);
         }
 
         // 3. Global config cwd
-        if let Ok(config) = GlobalConfig::load()
+        if let Ok(config) = self.load_global_config()
             && let Some(cwd) = config.cwd
         {
             return cwd;
         }
 
         // 4. Global env var
-        if let Some(val) = env::var_os("GEESE_CWD") {
+        if let Some(val) = self.env.var_os("GEESE_CWD") {
             return PathBuf::from(val);
         }
 
@@ -277,16 +287,12 @@ fn validate_name(name: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::{env, ffi::OsStr, fs, path::PathBuf, sync::Mutex};
+    use std::{env, ffi::OsStr, fs, path::PathBuf};
 
     use tempfile::tempdir;
 
     use super::Storage;
-    use crate::{GlobalConfig, error::Error};
-
-    /// Serialize all tests that touch process-wide environment variables so
-    /// they don't interfere with each other when run in parallel.
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    use crate::{Env, GlobalConfig, error::Error};
 
     #[test]
     fn manages_profile_lifecycle() {
@@ -399,17 +405,10 @@ mod tests {
     /// resolve_cwd tier 1: per-profile field wins over everything else.
     #[test]
     fn resolve_cwd_tier1_per_profile_field() {
-        let _env_guard = ENV_LOCK.lock().unwrap();
         let tempdir = tempdir().unwrap();
         let config_dir = tempdir.path().join("config");
-        let storage = Storage::at(tempdir.path().join("geese-root"));
-        // Isolate XDG and home-dir env vars
-        unsafe {
-            env::set_var("XDG_CONFIG_HOME", &config_dir);
-            env::remove_var("GEESE_CWD");
-            env::remove_var("GEESE_PROFILE_CWD_WORK");
-        }
-
+        let storage = Storage::at(tempdir.path().join("geese-root"))
+            .with_env(Env::fixed([("XDG_CONFIG_HOME", config_dir.clone())]));
         storage.create("work").unwrap();
         let profile_cwd = tempdir.path().join("profile-cwd");
         storage
@@ -420,7 +419,7 @@ mod tests {
         GlobalConfig {
             cwd: Some(tempdir.path().join("global-cwd")),
         }
-        .save()
+        .save_with(&storage.env)
         .unwrap();
 
         assert_eq!(storage.resolve_cwd("work"), profile_cwd);
@@ -429,45 +428,33 @@ mod tests {
     /// resolve_cwd tier 2: per-profile env var.
     #[test]
     fn resolve_cwd_tier2_per_profile_env_var() {
-        let _env_guard = ENV_LOCK.lock().unwrap();
         let tempdir = tempdir().unwrap();
         let config_dir = tempdir.path().join("config");
-        let storage = Storage::at(tempdir.path().join("geese-root"));
-        unsafe {
-            env::set_var("XDG_CONFIG_HOME", &config_dir);
-            env::remove_var("GEESE_CWD");
-        }
-
+        let env_cwd = tempdir.path().join("env-cwd");
+        let storage = Storage::at(tempdir.path().join("geese-root")).with_env(Env::fixed([
+            ("XDG_CONFIG_HOME", config_dir.clone()),
+            ("GEESE_PROFILE_CWD_WORK", env_cwd.clone()),
+        ]));
         storage.create("work").unwrap();
         // No per-profile field set
-        let env_cwd = tempdir.path().join("env-cwd");
-        unsafe { env::set_var("GEESE_PROFILE_CWD_WORK", &env_cwd) };
 
         // Global config points elsewhere — should be ignored
         GlobalConfig {
             cwd: Some(tempdir.path().join("global-cwd")),
         }
-        .save()
+        .save_with(&storage.env)
         .unwrap();
 
-        let resolved = storage.resolve_cwd("work");
-        unsafe { env::remove_var("GEESE_PROFILE_CWD_WORK") };
-        assert_eq!(resolved, env_cwd);
+        assert_eq!(storage.resolve_cwd("work"), env_cwd);
     }
 
     /// resolve_cwd tier 3: global config cwd.
     #[test]
     fn resolve_cwd_tier3_global_config() {
-        let _env_guard = ENV_LOCK.lock().unwrap();
         let tempdir = tempdir().unwrap();
         let config_dir = tempdir.path().join("config");
-        let storage = Storage::at(tempdir.path().join("geese-root"));
-        unsafe {
-            env::set_var("XDG_CONFIG_HOME", &config_dir);
-            env::remove_var("GEESE_CWD");
-            env::remove_var("GEESE_PROFILE_CWD_WORK");
-        }
-
+        let storage = Storage::at(tempdir.path().join("geese-root"))
+            .with_env(Env::fixed([("XDG_CONFIG_HOME", config_dir.clone())]));
         storage.create("work").unwrap();
         // No per-profile field, no per-profile env var
 
@@ -475,7 +462,7 @@ mod tests {
         GlobalConfig {
             cwd: Some(global_cwd.clone()),
         }
-        .save()
+        .save_with(&storage.env)
         .unwrap();
 
         assert_eq!(storage.resolve_cwd("work"), global_cwd);
@@ -484,39 +471,26 @@ mod tests {
     /// resolve_cwd tier 4: GEESE_CWD env var.
     #[test]
     fn resolve_cwd_tier4_global_env_var() {
-        let _env_guard = ENV_LOCK.lock().unwrap();
         let tempdir = tempdir().unwrap();
         let config_dir = tempdir.path().join("config");
-        let storage = Storage::at(tempdir.path().join("geese-root"));
-        unsafe {
-            env::set_var("XDG_CONFIG_HOME", &config_dir);
-            env::remove_var("GEESE_PROFILE_CWD_WORK");
-        }
-
+        let global_env_cwd = tempdir.path().join("geese-cwd");
+        let storage = Storage::at(tempdir.path().join("geese-root")).with_env(Env::fixed([
+            ("XDG_CONFIG_HOME", config_dir.clone()),
+            ("GEESE_CWD", global_env_cwd.clone()),
+        ]));
         storage.create("work").unwrap();
         // No per-profile field, no per-profile env var, no global config
 
-        let global_env_cwd = tempdir.path().join("geese-cwd");
-        unsafe { env::set_var("GEESE_CWD", &global_env_cwd) };
-
-        let resolved = storage.resolve_cwd("work");
-        unsafe { env::remove_var("GEESE_CWD") };
-        assert_eq!(resolved, global_env_cwd);
+        assert_eq!(storage.resolve_cwd("work"), global_env_cwd);
     }
 
     /// resolve_cwd tier 5: home directory fallback.
     #[test]
     fn resolve_cwd_tier5_home_dir_fallback() {
-        let _env_guard = ENV_LOCK.lock().unwrap();
         let tempdir = tempdir().unwrap();
         let config_dir = tempdir.path().join("config");
-        let storage = Storage::at(tempdir.path().join("geese-root"));
-        unsafe {
-            env::set_var("XDG_CONFIG_HOME", &config_dir);
-            env::remove_var("GEESE_CWD");
-            env::remove_var("GEESE_PROFILE_CWD_WORK");
-        }
-
+        let storage = Storage::at(tempdir.path().join("geese-root"))
+            .with_env(Env::fixed([("XDG_CONFIG_HOME", config_dir.clone())]));
         storage.create("work").unwrap();
         // Nothing set — should fall back to home dir
 

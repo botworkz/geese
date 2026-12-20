@@ -1,8 +1,11 @@
-use std::{env, fs, path::PathBuf};
+use std::{fs, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Error, Result};
+use crate::{
+    env::Env,
+    error::{Error, Result},
+};
 
 /// Global geese configuration, loaded from `$XDG_CONFIG_HOME/geese/config.toml`.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -16,7 +19,12 @@ impl GlobalConfig {
     /// Load from the standard location, returning a default config if the file
     /// does not exist.
     pub fn load() -> Result<Self> {
-        let path = global_config_path()?;
+        Self::load_with(&Env::default())
+    }
+
+    /// Like [`Self::load`], finding the file with the variables of `env`.
+    pub fn load_with(env: &Env) -> Result<Self> {
+        let path = global_config_path_with(env)?;
         if !path.is_file() {
             return Ok(GlobalConfig::default());
         }
@@ -27,7 +35,12 @@ impl GlobalConfig {
 
     /// Persist to the standard location, creating parent directories as needed.
     pub fn save(&self) -> Result<()> {
-        let path = global_config_path()?;
+        self.save_with(&Env::default())
+    }
+
+    /// Like [`Self::save`], finding the file with the variables of `env`.
+    pub fn save_with(&self, env: &Env) -> Result<()> {
+        let path = global_config_path_with(env)?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -40,7 +53,11 @@ impl GlobalConfig {
 /// `$XDG_CONFIG_HOME/geese/config.toml`, falling back to
 /// `$HOME/.config/geese/config.toml`.
 pub fn global_config_path() -> Result<PathBuf> {
-    let config_home = match env::var_os("XDG_CONFIG_HOME") {
+    global_config_path_with(&Env::default())
+}
+
+fn global_config_path_with(env: &Env) -> Result<PathBuf> {
+    let config_home = match env.var_os("XDG_CONFIG_HOME") {
         Some(dir) => PathBuf::from(dir),
         None => {
             let home = dirs::home_dir().ok_or(Error::NoDataDir)?;
