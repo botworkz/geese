@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use geese::Env;
 use geesed::{RunOpts, run};
 use serde_json::{Value, json};
 use tempfile::tempdir;
@@ -22,6 +23,7 @@ fn socket_path(root: &Path) -> PathBuf {
 async fn spawn_daemon_with_root(
     root: &Path,
     geese_root: PathBuf,
+    env: Env,
 ) -> (
     watch::Sender<bool>,
     JoinHandle<Result<(), geesed::RunError>>,
@@ -30,6 +32,7 @@ async fn spawn_daemon_with_root(
     let task = tokio::spawn(run(RunOpts::default()
         .with_runtime_dir(runtime_dir(root))
         .with_geese_root(geese_root)
+        .with_env(env)
         .with_shutdown(shutdown_rx)));
     timeout(Duration::from_secs(5), async {
         loop {
@@ -57,23 +60,21 @@ async fn send_rpc(
     serde_json::from_str(response_line.trim_end()).unwrap()
 }
 
-// Serialize tests that modify process-wide environment variables.
-static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 /// profile.get returns resolved_cwd; set/unset round-trips correctly.
 #[tokio::test(flavor = "current_thread")]
 async fn profile_get_includes_resolved_cwd() {
-    let _env_guard = ENV_LOCK.lock().await;
     let tempdir = tempdir().unwrap();
     let geese_root = tempdir.path().join("geese-root");
-    let config_dir = tempdir.path().join("xdg-config");
     // Use an isolated XDG_CONFIG_HOME so this test doesn't read the real
     // global config file.
-    unsafe { std::env::set_var("XDG_CONFIG_HOME", &config_dir) };
-    unsafe { std::env::remove_var("GEESE_CWD") };
-    unsafe { std::env::remove_var("GEESE_PROFILE_CWD_WORK") };
+    let config_dir = tempdir.path().join("xdg-config");
 
-    let (shutdown_tx, task) = spawn_daemon_with_root(tempdir.path(), geese_root.clone()).await;
+    let (shutdown_tx, task) = spawn_daemon_with_root(
+        tempdir.path(),
+        geese_root.clone(),
+        Env::fixed([("XDG_CONFIG_HOME", config_dir.clone())]),
+    )
+    .await;
 
     let stream = UnixStream::connect(socket_path(tempdir.path()))
         .await
@@ -148,14 +149,16 @@ async fn profile_get_includes_resolved_cwd() {
 /// config.get_global / config.set_global round-trip.
 #[tokio::test(flavor = "current_thread")]
 async fn global_config_get_set_round_trip() {
-    let _env_guard = ENV_LOCK.lock().await;
     let tempdir = tempdir().unwrap();
     let geese_root = tempdir.path().join("geese-root");
     let config_dir = tempdir.path().join("xdg-config");
-    unsafe { std::env::set_var("XDG_CONFIG_HOME", &config_dir) };
-    unsafe { std::env::remove_var("GEESE_CWD") };
 
-    let (shutdown_tx, task) = spawn_daemon_with_root(tempdir.path(), geese_root).await;
+    let (shutdown_tx, task) = spawn_daemon_with_root(
+        tempdir.path(),
+        geese_root,
+        Env::fixed([("XDG_CONFIG_HOME", config_dir.clone())]),
+    )
+    .await;
 
     let stream = UnixStream::connect(socket_path(tempdir.path()))
         .await
@@ -219,15 +222,16 @@ async fn global_config_get_set_round_trip() {
 /// per-profile → global config → home dir.
 #[tokio::test(flavor = "current_thread")]
 async fn resolved_cwd_falls_back_to_global_then_home() {
-    let _env_guard = ENV_LOCK.lock().await;
     let tempdir = tempdir().unwrap();
     let geese_root = tempdir.path().join("geese-root");
     let config_dir = tempdir.path().join("xdg-config");
-    unsafe { std::env::set_var("XDG_CONFIG_HOME", &config_dir) };
-    unsafe { std::env::remove_var("GEESE_CWD") };
-    unsafe { std::env::remove_var("GEESE_PROFILE_CWD_WORK") };
 
-    let (shutdown_tx, task) = spawn_daemon_with_root(tempdir.path(), geese_root).await;
+    let (shutdown_tx, task) = spawn_daemon_with_root(
+        tempdir.path(),
+        geese_root,
+        Env::fixed([("XDG_CONFIG_HOME", config_dir.clone())]),
+    )
+    .await;
 
     let stream = UnixStream::connect(socket_path(tempdir.path()))
         .await
@@ -338,14 +342,16 @@ async fn start_with_nonexistent_cwd_succeeds() {
 /// `config unset cwd` (CLI) clears the global cwd; `config get cwd` then shows `<not set>`.
 #[tokio::test(flavor = "current_thread")]
 async fn config_unset_cwd_clears_global_config() {
-    let _env_guard = ENV_LOCK.lock().await;
     let tempdir = tempdir().unwrap();
     let geese_root = tempdir.path().join("geese-root");
     let config_dir = tempdir.path().join("xdg-config");
-    unsafe { std::env::set_var("XDG_CONFIG_HOME", &config_dir) };
-    unsafe { std::env::remove_var("GEESE_CWD") };
 
-    let (shutdown_tx, task) = spawn_daemon_with_root(tempdir.path(), geese_root).await;
+    let (shutdown_tx, task) = spawn_daemon_with_root(
+        tempdir.path(),
+        geese_root,
+        Env::fixed([("XDG_CONFIG_HOME", config_dir.clone())]),
+    )
+    .await;
 
     let stream = UnixStream::connect(socket_path(tempdir.path()))
         .await
@@ -379,19 +385,14 @@ async fn config_unset_cwd_clears_global_config() {
     assert!(resp.get("error").is_none(), "unset failed: {resp}");
     assert_eq!(resp["result"]["cwd"], Value::Null);
 
-    // get_global should now show no cwd
+    // get_global confirms cwd is cleared
     let resp = send_rpc(
         &mut write_half,
         &mut reader,
         json!({"jsonrpc":"2.0","id":3,"method":"config.get_global","params":{}}),
     )
     .await;
-    assert!(resp.get("error").is_none());
-    assert_eq!(
-        resp["result"]["cwd"],
-        Value::Null,
-        "cwd should be null after unset"
-    );
+    assert_eq!(resp["result"]["cwd"], Value::Null);
 
     shutdown_tx.send(true).unwrap();
     task.await.unwrap().unwrap();

@@ -30,6 +30,8 @@ pub struct RunOpts {
     pub runtime_dir: Option<PathBuf>,
     pub geese_root: Option<PathBuf>,
     pub goose_bin: Option<PathBuf>,
+    /// Where storage reads its variables from.
+    pub env: geese::Env,
     pub shutdown: Option<watch::Receiver<bool>>,
 }
 
@@ -46,6 +48,11 @@ impl RunOpts {
 
     pub fn with_goose_bin(mut self, goose_bin: impl Into<PathBuf>) -> Self {
         self.goose_bin = Some(goose_bin.into());
+        self
+    }
+
+    pub fn with_env(mut self, env: geese::Env) -> Self {
+        self.env = env;
         self
     }
 
@@ -79,6 +86,7 @@ pub async fn run(opts: RunOpts) -> Result<(), RunError> {
             Some(root) => geese::Storage::at(root),
             None => geese::Storage::from_env().map_err(|e| RunError::Storage(e.to_string()))?,
         };
+        let s = s.with_env(opts.env);
         Arc::new(Mutex::new(s))
     };
 

@@ -1,5 +1,6 @@
 use std::{
     env,
+    ffi::{OsStr, OsString},
     io::ErrorKind,
     path::{Path, PathBuf},
 };
@@ -240,21 +241,29 @@ impl GeesedClient {
 /// case — the second spawn loses the lock and exits, the second
 /// caller's connect attempt finds the first one's socket.
 pub async fn ensure_running() -> Result<GeesedClient, ClientError> {
-    match GeesedClient::connect().await {
+    ensure_running_with(&[]).await
+}
+
+/// Like [`ensure_running`], with `vars` set on top of the process's environment
+/// both here and for a `geesed` which is spawned. Unlike `geese::Env::fixed`,
+/// every other variable is still read from the process.
+pub async fn ensure_running_with(vars: &[(&str, &OsStr)]) -> Result<GeesedClient, ClientError> {
+    let socket_path = socket_path_with(vars);
+    match GeesedClient::connect_at(&socket_path).await {
         Ok(client) => return Ok(client),
         Err(ClientError::NotRunning(_)) => {}
         Err(e) => return Err(e),
     }
 
     let geesed_bin =
-        find_geesed_binary().ok_or_else(|| ClientError::NotRunning(default_socket_path()))?;
+        find_geesed_binary(vars).ok_or_else(|| ClientError::NotRunning(socket_path.clone()))?;
 
     // Capture geesed's stdout/stderr to a log file in the runtime dir so
     // autospawn failures (binary missing dep, lockfile race we lost, panic
     // on startup, ...) leave a forensic trail instead of being silently
     // swallowed. Without this every `geese new foo` that hits a daemon
     // problem dead-ends at "geesed: not running" with no actionable info.
-    let dir = runtime_dir();
+    let dir = runtime_dir(vars);
     std::fs::create_dir_all(&dir).ok();
     let log_path = dir.join("geesed.log");
     let log = std::fs::OpenOptions::new()
@@ -265,29 +274,20 @@ pub async fn ensure_running() -> Result<GeesedClient, ClientError> {
     let log_clone = log.try_clone().map_err(ClientError::Io)?;
 
     let mut cmd = std::process::Command::new(&geesed_bin);
-    cmd.stdin(std::process::Stdio::null())
+    cmd.envs(vars.iter().copied())
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::from(log))
         .stderr(std::process::Stdio::from(log_clone));
 
-    // Detach from the cli's controlling terminal / session so the daemon
-    // survives the cli exiting. Without setsid a SIGHUP on terminal close
-    // would kill geesed along with the shell that spawned it.
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: setsid is async-signal-safe; pre_exec only invokes it.
-        unsafe {
-            cmd.pre_exec(|| {
-                nix::unistd::setsid()
-                    .map(|_| ())
-                    .map_err(std::io::Error::from)
-            });
-        }
-    }
+    // Detaching from the cli's controlling terminal used to live here as an
+    // `unsafe { cmd.pre_exec(setsid) }` block. It has moved into geesed
+    // itself (see `geesed::run`'s `setsid` call), which detects autospawn
+    // by `stdin.is_terminal() == false` — exactly the case we set up here
+    // by redirecting stdin to `/dev/null`. The daemon-detach contract is
+    // the same; the unsafe block is gone.
 
     cmd.spawn().map_err(ClientError::Io)?;
 
-    let socket_path = default_socket_path();
     let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(5);
     while tokio::time::Instant::now() < deadline {
         if socket_path.exists() {
@@ -296,10 +296,18 @@ pub async fn ensure_running() -> Result<GeesedClient, ClientError> {
         tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
     }
 
-    GeesedClient::connect().await
+    GeesedClient::connect_at(&socket_path).await
 }
 
-pub(crate) fn find_geesed_binary() -> Option<PathBuf> {
+/// `key` as `vars` sets it, or else as the process's environment does.
+fn var_with(vars: &[(&str, &OsStr)], key: &str) -> Option<OsString> {
+    vars.iter()
+        .find(|(name, _)| *name == key)
+        .map(|(_, value)| value.to_os_string())
+        .or_else(|| env::var_os(key))
+}
+
+pub(crate) fn find_geesed_binary(vars: &[(&str, &OsStr)]) -> Option<PathBuf> {
     // 1. Next to the current executable
     if let Ok(exe) = std::env::current_exe()
         && let Some(parent) = exe.parent()
@@ -311,7 +319,7 @@ pub(crate) fn find_geesed_binary() -> Option<PathBuf> {
     }
 
     // 2. Search $PATH
-    if let Some(path_var) = std::env::var_os("PATH") {
+    if let Some(path_var) = var_with(vars, "PATH") {
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join("geesed");
             if candidate.is_file() {
@@ -416,11 +424,15 @@ fn map_connect_error(error: std::io::Error, socket_path: PathBuf) -> ClientError
 }
 
 fn default_socket_path() -> PathBuf {
-    runtime_dir().join("control.sock")
+    socket_path_with(&[])
 }
 
-fn runtime_dir() -> PathBuf {
-    match env::var_os("XDG_RUNTIME_DIR") {
+fn socket_path_with(vars: &[(&str, &OsStr)]) -> PathBuf {
+    runtime_dir(vars).join("control.sock")
+}
+
+fn runtime_dir(vars: &[(&str, &OsStr)]) -> PathBuf {
+    match var_with(vars, "XDG_RUNTIME_DIR") {
         Some(runtime_dir) => PathBuf::from(runtime_dir).join("geese"),
         None => env::temp_dir().join(format!("geese-{}", Uid::current().as_raw())),
     }
